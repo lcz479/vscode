@@ -173,3 +173,41 @@ python3 -m sglang.launch_server \
 **别显式造联合分布，把似然写成内积。** 块概率随块长指数爆炸，但相邻对的「搭不搭」可由 out / in 两组向量的内积给出——要结构、不要维度。
 
 **训练目标要与验收规则同构。** 求全局最优反而更差、逐槽局部 softmax 才对、监督只落在 oracle 前缀、干扰项只罚「目标也讨厌」的候选——这四件事说的是同一句话：训练时优化的量，必须是部署时真正被计分的量（最长正确前缀）。
+
+
+---
+
+## 6. 附录：verl-SpeCo 接入新算法的六层扩展点
+
+本节把 LiLiCorr 从「论文里的方法」落到「训练框架里能跑的代码」，对照 [verl-SpeCo PR #168](https://github.com/verl-project/verl-SpeCo/pull/168) 的 41 个文件改动，总结出一套**接入新算法需要碰哪些层、每层改哪个文件**的地图。
+
+![verl-SpeCo 接入新算法的六层扩展点：模型层、训练后端、工厂注册、训练接线、配置示例、测试验证](images/fig4-verl-speco-extension-points.png)
+
+> 图 4 · verl-SpeCo 接入新算法的六层扩展点。前两层（模型层、训练后端）为纯新增代码；中间三层（工厂注册、训练接线、配置示例）为既有代码的改动点；最后一层为测试验证。共 41 个文件：新增 19、改动 22。
+
+### 6.1 六层各改什么
+
+| 层 | 数量 | 关键文件 | 判定标准 |
+|---|---|---|---|
+| 1 模型层 | 新增 4 | `configuration_lilicorr.py`、`modeling_lilicorr.py`、两个 `__init__.py` | 能 import、config 往返一致 |
+| 2 训练后端 | 新增 1 · 改 1 | `lilicorr_trainer_backend.py`（主体 504 行）、`dflash_trainer_backend.py`（`_block_lattice_loss` 钩子） | 基类钩子不影响其余 8 个算法 |
+| 3 工厂注册 | 改 2 | `backends/factory.py`（SUPPORTED 元组 + 分支）、`models/auto.py`（架构白名单 + 别名分支） | 两条注册链都通 |
+| 4 训练接线 | 改 16 | `base_trainer.py`（9 处）、`draft_training_loop.py`（7 处）、`vllm_runtime.py`（73 行）、`oldlogprob_layer_ids.py` 等 | 训练能跑、指标看得见、服务能起 |
+| 5 配置示例 | 改 3 | `speco_base.yaml`（+21 键）、`docs/usage.md`、`examples/run_qwen3-8b_drafter_lilicorr_vllm_npu.sh` | 照着 example 能复现 |
+| 6 测试验证 | 新增 14 | `test_lilicorr_*.py` ×9、`lilicorr_golden.json`、`tests/integration` ×3 | 单测不跳过、数值对 golden |
+
+### 6.2 三个关键判断
+
+**为什么新增的「块状格子损失」挂在 `_block_lattice_loss` 而不是既有的 `_auxiliary_loss`。** 后者看到的是 `[n_rows, H]`，块维度已经丢失，无法重建 `[bsz, nb, block, H]`；而格子损失需要 `block_keep_mask`、`anchor_positions`、`context_feature`、`document_ids` 这些只存在于 `forward()` 局部变量里的量。基类新增类属性 `_block_lattice_loss = None`，子类用**名字遮蔽**（name-shadowing）定义同名方法即激活——8 个既有算法零改动、零行为变化；若改成 `raise NotImplementedError` 的抽象方法，9 个子类都要补空实现。
+
+**为什么 `model_type` 与 `architectures` 必须分离。** 导出的 checkpoint 里 `model_type` 必须是 target 家族（如 `qwen3`，供 transformers `AutoConfig` 解析），`architectures` 才写 `LiLiCorrDraftModel`（供 vLLM 分派）。写死 `qwen3` 会破坏非 Qwen target（P1-3）。
+
+**为什么第 4 层要改 16 个文件。** 这套架构里算法身份没有单一注册表——`speculative_algorithm` / `model_type` 这个字符串在全仓库被 20 多个子系统各自独立匹配。其中只有 3 个位置漏改会报错（`vllm_runtime` 的 5 条校验、`sglang_runtime` 的显式拒绝、`standalone_tq_producer` 的 saved_hidden 拒绝）；其余 13 个漏改是**静默失效**——`standalone_layer_ids` 层号错位但形状合法、`standalone_tracking` 漏加则 wandb 上什么都看不到、`rollout_publish` 漏加则热发布缺 lm_head。
+
+### 6.3 接入新算法的最小检查表
+
+1. **能 import**：`from verl_speco.models.<algo> import XxxDraftModel` 成功，`XxxConfig().to_dict()` 往返一致；
+2. **两条注册链都通**：`factory.SUPPORTED_DRAFTER_ALGORITHMS` + `models/auto.py` 白名单/别名分支；
+3. **基类钩子不伤旧算法**：跑一遍 DFlash 单测确认零回归；
+4. **指标看得见**：wandb 上能看到新算法的专有指标（这一条最容易被误判为「已接好」）；
+5. **服务能起**：vLLM 能加载导出的 checkpoint，`num_speculative_tokens == block_size - 1`。
